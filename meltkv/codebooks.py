@@ -6,13 +6,24 @@ from typing import List, Optional, Sequence, Tuple, Union
 import torch
 
 DEFAULT_CODEBOOK_DIR = Path(__file__).resolve().parent.parent / "codebooks"
-BIT_SETTING_TO_M = {"2bit": 32, "1bit": 16, "nomid": 32}
+
+# Compression density → subspace count M (head_dim / M = dsub).
+BIT_SETTING_TO_M = {"1bit": 16, "2bit": 32}
+
+# layout × bit → default fused decode mode ("off" = dequant/SDPA or pre-RoPE).
+LAYOUT_BIT_TO_DECODE = {
+    ("mid", "2bit"): "multi",   # low+mid+high, M=32 fused
+    ("mid", "1bit"): "off",     # low+mid+high, M=16 (no multi .so yet)
+    ("nomid", "2bit"): "nomid",  # low+high, M=32 fused
+    ("nomid", "1bit"): "nomid",  # low+high, M=16 fused
+}
+
 KEY_HEADS_PER_GROUP = 2
 VAL_HEADS_PER_GROUP = 8
 
 
 def default_channel_groups(M: int) -> Tuple[List[int], List[int], List[int]]:
-    """3-tier (low/mid/high) groups used by the multi kernel / PPL release."""
+    """3-tier low/mid/high (6/8/10) — layout=mid."""
     if M == 32:
         high = [12, 13, 14, 15, 28, 29, 30, 31]
         mid = [4, 5, 6, 7, 8, 9, 10, 11, 20, 21, 22, 23, 24, 25, 26, 27]
@@ -27,14 +38,8 @@ def default_channel_groups(M: int) -> Tuple[List[int], List[int], List[int]]:
 
 
 def nomid_channel_groups(M: int = 32) -> Tuple[List[int], List[int], List[int]]:
-    """
-    2-tier groups matching kernels/nomid Interface.cu / Kernel.cuh.
-
-    Packed slot i pairs low_groups[i] with high_groups[i] into one uint16.
-    For M=32 this yields MK=M/2=16 packed key codes per token.
-    """
+    """2-tier low/high (6/10), mid removed — layout=nomid."""
     if M == 32:
-        # Must match Interface.template.cu index walk order.
         low = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]
         high = [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]
         mid: List[int] = []
@@ -47,29 +52,102 @@ def nomid_channel_groups(M: int = 32) -> Tuple[List[int], List[int], List[int]]:
     return high, mid, low
 
 
+def normalize_layout_bit(
+    *,
+    layout: Optional[str],
+    bit_setting: str,
+) -> Tuple[str, str]:
+    """
+    Accept new CLI (--layout mid|nomid, --bit-setting 1bit|2bit) and
+    legacy `--bit-setting nomid` (= layout=nomid, bit=2bit).
+    """
+    if bit_setting == "nomid":
+        # Legacy alias overrides layout.
+        return "nomid", "2bit"
+    if bit_setting not in BIT_SETTING_TO_M:
+        raise ValueError("bit_setting must be '1bit', '2bit', or legacy 'nomid'")
+    layout = layout or "mid"
+    if layout not in ("mid", "nomid"):
+        raise ValueError("layout must be 'mid' or 'nomid'")
+    return layout, bit_setting
+
+
+def resolve_M(bit_setting: str, M: Optional[int] = None) -> int:
+    expected = BIT_SETTING_TO_M[bit_setting]
+    if M is None:
+        return expected
+    if int(M) != expected:
+        raise ValueError(
+            f"-M {M} is incompatible with --bit-setting {bit_setting}. "
+            f"Use -M {expected}."
+        )
+    return expected
+
+
+def resolve_channel_groups(
+    layout: str, M: int
+) -> Tuple[List[int], List[int], List[int]]:
+    if layout == "nomid":
+        return nomid_channel_groups(M)
+    if layout == "mid":
+        return default_channel_groups(M)
+    raise ValueError(f"Unknown layout={layout}")
+
+
+def default_codebook_name(layout: str, bit_setting: str) -> str:
+    if layout == "mid":
+        return f"llama3_{bit_setting}.pt"
+    # nomid
+    if bit_setting == "2bit":
+        return "llama3_nomid.pt"  # legacy filename for nomid×2bit
+    return f"llama3_nomid_{bit_setting}.pt"
+
+
 def resolve_packed_codebook_path(
+    layout: str,
     bit_setting: str,
     codebook_path: Optional[Union[str, Path]] = None,
     codebook_dir: Optional[Union[str, Path]] = None,
 ) -> Path:
-    if bit_setting not in BIT_SETTING_TO_M:
-        raise ValueError("bit_setting must be '1bit', '2bit', or 'nomid'")
-
     if codebook_path is not None:
         path = Path(codebook_path)
     else:
         root = Path(codebook_dir) if codebook_dir is not None else DEFAULT_CODEBOOK_DIR
-        # nomid ships separately; default filename llama3_nomid.pt
-        fname = f"llama3_{bit_setting}.pt"
-        path = root / fname
+        path = root / default_codebook_name(layout, bit_setting)
     if not path.is_file():
         raise FileNotFoundError(
             f"Packed codebook not found: {path}. "
-            "Expected meltkv_codebook_v1 under codebooks/ "
-            "(llama3_2bit.pt / llama3_1bit.pt / llama3_nomid.pt), "
-            "or pass --codebook explicitly."
+            "Expected under codebooks/: "
+            "llama3_2bit.pt, llama3_1bit.pt, llama3_nomid.pt, llama3_nomid_1bit.pt "
+            "(or pass --codebook)."
         )
     return path
+
+
+def resolve_decode_mode(
+    layout: str,
+    bit_setting: str,
+    decode_mode: str,
+) -> str:
+    """Map off|auto|multi|nomid → concrete fused mode or off."""
+    if decode_mode == "auto":
+        decode_mode = LAYOUT_BIT_TO_DECODE[(layout, bit_setting)]
+    if decode_mode == "off":
+        return "off"
+    if decode_mode == "multi":
+        if layout != "mid":
+            raise ValueError("--decode-mode multi requires --layout mid (low+mid+high).")
+        if bit_setting != "2bit":
+            raise ValueError(
+                "--decode-mode multi currently supports M=32 / 2bit only "
+                "(no multi M=16 binding)."
+            )
+        return "multi"
+    if decode_mode == "nomid":
+        if layout != "nomid":
+            raise ValueError("--decode-mode nomid requires --layout nomid (low+high).")
+        return "nomid"
+    raise ValueError(f"Unknown decode_mode={decode_mode}")
 
 
 def _to_device(t: torch.Tensor, device) -> torch.Tensor:
@@ -131,6 +209,7 @@ def load_packed_codebooks(
     meta = {
         "path": str(path),
         "bit_setting": blob.get("bit_setting"),
+        "layout": blob.get("layout"),
         "M": blob.get("M"),
         "nbits": blob.get("nbits"),
         "num_layers": L,

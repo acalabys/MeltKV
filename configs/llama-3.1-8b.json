@@ -4,6 +4,7 @@
   "stride": 8192,
   "d": 128,
   "M": 32,
+  "layout": "mid",
   "bit_setting": "2bit",
   "folder": "Meta-Llama-3.1-8B"
 }

@@ -71,7 +71,12 @@ class MeltKVCache(metaclass=Singleton):
 
     @classmethod
     def has_instance(cls):
-        return cls._instance is not None
+        return cls in Singleton._instances or cls._instance is not None
+
+    @classmethod
+    def clear_instance(cls):
+        cls._instance = None
+        Singleton._instances.pop(cls, None)
 
     def __init__(
         self,
@@ -487,16 +492,17 @@ class MeltKVCache(metaclass=Singleton):
             raise RuntimeError("Prefill codes missing; call quantize() before decoding_mixed().")
 
         r = int(self.residualed_tokens[layer_idx])
-        if r >= self.max_residual_length:
+        n = key_states.size(2)
+        if r + n > self.max_residual_length:
             self._flush_residual(layer_idx)
             r = 0
 
-        n = key_states.size(2)
         self.key_residual_cache[layer_idx][:, :, r : r + n, :] = key_states
         self.value_residual_cache[layer_idx][:, :, r : r + n, :] = value_states
         self.residualed_tokens[layer_idx] = r + n
-        # seen_tokens tracks quantized length only; residuals are separate.
-        quantized_len = int(self.key_cache_highlow[layer_idx].size(2))
+        self.seen_tokens[layer_idx] = int(self.seen_tokens[layer_idx]) + n
+
+        quantized_len = int(self.seen_tokens[layer_idx]) - int(self.residualed_tokens[layer_idx])
         r_tok = int(self.residualed_tokens[layer_idx])
 
         dense_hl, dense_mid = densify_key_codes(

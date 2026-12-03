@@ -9,12 +9,12 @@ dist/
 *.log
 .env
 .vscode/
+.DS_Store
 
-# Local weights / datasets / registration drafts
+# Local weights / datasets / registration drafts (do not ship)
 /models/
-/datasets/trec
-/datasets/triviaqa
-/datasets/*/
+/datasets/**
+!/datasets/README.md
 *.docx
 
 # Checkpoints & logs
@@ -26,9 +26,11 @@ data/
 results/
 wandb/
 
-# Keep shipped codebooks and prebuilt CUDA extensions
+# Keep shipped codebooks and primary prebuilt CUDA extensions
 *.pt
 !codebooks/*.pt
 *.so
-!kernels/bindings*.so
-!kernels/nomid/bindings*.so
+!kernels/bindings.cpython-*.so
+!kernels/nomid/bindings.cpython-*.so
+# Ignore dated/duplicate local builds
+kernels/nomid/bindings_*.so

@@ -18,16 +18,18 @@ C6, C8, C10 = 64, 256, 1024
 
 
 def l2Ns(length: int) -> int:
-    """Heuristic split count used by the compiled kernel specializations."""
+    """Heuristic split count used by the compiled kernel specializations.
+
+    Shipped multi/nomid bindings start at Ns=2 (no Ns=1 specialization).
+    """
     if length > 2048:
         return 32
     if length > 256:
         return 16
     if length > 128:
         return 4
-    if length > 64:
-        return 2
-    return 1
+    # Ns>=2 always — matches compiled flash_decoding_* symbols.
+    return 2
 
 
 def scalar_type_to_str(scalar_t) -> str:
@@ -52,7 +54,7 @@ def resolve_bindings_path(
     if mode == "nomid":
         candidates = [
             DEFAULT_NOMID_SO,
-            KERNELS_DIR / "nomid" / "bindings_1022.cpython-312-x86_64-linux-gnu.so",
+            *sorted((KERNELS_DIR / "nomid").glob("bindings.cpython-*.so")),
             *sorted((KERNELS_DIR / "nomid").glob("bindings*.so")),
         ]
     else:

@@ -18,12 +18,13 @@ if str(ROOT) not in sys.path:
 
 from meltkv.cache import MeltKVCache, nbits_to_dtype
 from meltkv.codebooks import (
-    BIT_SETTING_TO_M,
     KEY_HEADS_PER_GROUP,
     VAL_HEADS_PER_GROUP,
-    default_channel_groups,
     load_packed_codebooks,
-    nomid_channel_groups,
+    normalize_layout_bit,
+    resolve_M,
+    resolve_channel_groups,
+    resolve_decode_mode,
     resolve_packed_codebook_path,
 )
 from meltkv.config import MeltKVConfig, load_config
@@ -54,7 +55,7 @@ def parse_args():
         "-M",
         type=int,
         default=None,
-        help="PQ subspaces (2bit/nomid→32, 1bit→16)",
+        help="PQ subspaces (2bit→32, 1bit→16); usually omit",
     )
     p.add_argument("--nbits", type=int, default=None, help="Value cache dtype bits")
     p.add_argument("--seed", type=int, default=42)
@@ -68,10 +69,16 @@ def parse_args():
         default=["evaluation"],
     )
     p.add_argument(
+        "--layout",
+        choices=["mid", "nomid"],
+        default="mid",
+        help="Key tiers: mid=low+mid+high (6/8/10), nomid=low+high (6/10)",
+    )
+    p.add_argument(
         "--bit-setting",
         choices=["1bit", "2bit", "nomid"],
         default="2bit",
-        help="Packed codebook selector / channel-group layout",
+        help="Density: 1bit→M=16, 2bit→M=32. Legacy 'nomid' = --layout nomid --bit-setting 2bit",
     )
     p.add_argument(
         "--codebook",
@@ -88,14 +95,17 @@ def parse_args():
     )
     p.add_argument(
         "--decode-mode",
-        choices=["off", "multi", "nomid"],
+        choices=["off", "auto", "multi", "nomid"],
         default="off",
-        help="Fused CUDA decode: off | multi(low/mid/high) | nomid(low/high)",
+        help=(
+            "Fused CUDA decode: off | auto(from layout×bit) | "
+            "multi(low+mid+high) | nomid(low+high)"
+        ),
     )
     p.add_argument(
         "--decode-kernel",
         action="store_true",
-        help="Deprecated alias for --decode-mode multi",
+        help="Alias for --decode-mode auto",
     )
     p.add_argument(
         "--bindings",
@@ -126,25 +136,19 @@ def parse_args():
     return p.parse_args()
 
 
-def resolve_M(bit_setting: str, M: int | None) -> int:
-    expected = BIT_SETTING_TO_M[bit_setting]
-    if M is None:
-        return expected
-    if int(M) != expected:
-        raise ValueError(
-            f"-M {M} is incompatible with --bit-setting {bit_setting}. "
-            f"Use -M {expected}."
-        )
-    return expected
-
-
 def main():
     args = parse_args()
     Timer("").start()
 
+    layout, bit_setting = normalize_layout_bit(
+        layout=args.layout,
+        bit_setting=args.bit_setting,
+    )
+
     decode_mode = args.decode_mode
     if args.decode_kernel and decode_mode == "off":
-        decode_mode = "multi"
+        decode_mode = "auto"
+    decode_mode = resolve_decode_mode(layout, bit_setting, decode_mode)
 
     config = MeltKVConfig()
     config.device = "cuda"
@@ -153,8 +157,9 @@ def main():
     config += load_config(config.config_root / "default.json")
     config += load_config(config.config_root / args.file)
 
-    config.bit_setting = args.bit_setting
-    config.M = resolve_M(args.bit_setting, args.M)
+    config.layout = layout
+    config.bit_setting = bit_setting
+    config.M = resolve_M(bit_setting, args.M)
     if args.nbits is not None:
         config.nbits = args.nbits
     config.dataset = args.dataset
@@ -201,8 +206,8 @@ def main():
 
     tprint(f"Loading model from {config.model_path}")
     tprint(
-        f"bit_setting={config.bit_setting} M={config.M} d={config.d} "
-        f"decode_mode={config.decode_mode} quant_rope={config.quant_rope}"
+        f"layout={layout} bit={bit_setting} M={config.M} d={config.d} "
+        f"decode_mode={decode_mode} quant_rope={config.quant_rope}"
     )
     with config.context.init_context:
         model = AutoModelForCausalLM.from_pretrained(
@@ -228,20 +233,19 @@ def main():
     H_kv = config.model_config.num_key_value_heads
     device = config.device
 
-    if decode_mode == "nomid" or args.bit_setting == "nomid":
-        high_groups, mid_groups, low_groups = nomid_channel_groups(config.M)
-    else:
-        high_groups, mid_groups, low_groups = default_channel_groups(config.M)
+    high_groups, mid_groups, low_groups = resolve_channel_groups(layout, config.M)
+    tier_name = "low+high" if layout == "nomid" else "low+mid+high"
 
     codebook_path = resolve_packed_codebook_path(
-        "nomid" if (decode_mode == "nomid" or args.bit_setting == "nomid") else config.bit_setting,
+        layout,
+        bit_setting,
         codebook_path=args.codebook,
         codebook_dir=ROOT / "codebooks",
     )
     tprint(f"Loading packed codebooks: {codebook_path}")
     tprint(
-        f"channel groups high={len(high_groups)} mid={len(mid_groups)} low={len(low_groups)} "
-        f"(high={high_groups} mid={mid_groups} low={low_groups})"
+        f"tiers={tier_name} high={len(high_groups)} mid={len(mid_groups)} "
+        f"low={len(low_groups)}"
     )
     k_high, k_mid, k_low, v_all, cb_meta = load_packed_codebooks(
         codebook_path,
@@ -255,7 +259,6 @@ def main():
         raise ValueError(
             f"Config M={config.M} does not match packed codebook M={cb_meta['M']}."
         )
-    # Prefer packed-file head-grouping (nomid private runs often use key_hpg=4).
     if cb_meta.get("key_heads_per_group") is not None:
         key_hpg = int(cb_meta["key_heads_per_group"])
     if cb_meta.get("val_heads_per_group") is not None:
@@ -277,11 +280,12 @@ def main():
             f"Packed value groups={len(v_all)} != H_kv/val_hpg={H_kv // val_hpg}"
         )
 
-    if decode_mode != "off" and config.M != 32:
-        raise ValueError("Fused decode currently requires -M 32.")
+    if decode_mode == "multi" and config.M != 32:
+        raise ValueError("Fused --decode-mode multi currently requires M=32 (2bit).")
+    if decode_mode == "nomid" and config.M not in (16, 32):
+        raise ValueError("Fused --decode-mode nomid supports M=16 or M=32.")
 
-    # Reset singleton between runs in the same process.
-    MeltKVCache._instance = None
+    MeltKVCache.clear_instance()
     cache = MeltKVCache(
         bs=1,
         num_key_value_heads=H_kv,
