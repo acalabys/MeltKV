@@ -5,9 +5,19 @@ __pycache__/
 build/
 dist/
 *.o
-*.so
 *.out
-*.pt
+*.log
+.env
+.vscode/
+
+# Local weights / datasets / registration drafts
+/models/
+/datasets/trec
+/datasets/triviaqa
+/datasets/*/
+*.docx
+
+# Checkpoints & logs
 *.pth
 *.bin
 *.safetensors
@@ -15,6 +25,10 @@ checkpoints/
 data/
 results/
 wandb/
-.env
-*.log
-.vscode/
+
+# Keep shipped codebooks and prebuilt CUDA extensions
+*.pt
+!codebooks/*.pt
+*.so
+!kernels/bindings*.so
+!kernels/nomid/bindings*.so

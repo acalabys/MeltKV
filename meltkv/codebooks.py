@@ -6,12 +6,13 @@ from typing import List, Optional, Sequence, Tuple, Union
 import torch
 
 DEFAULT_CODEBOOK_DIR = Path(__file__).resolve().parent.parent / "codebooks"
-BIT_SETTING_TO_M = {"2bit": 32, "1bit": 16}
+BIT_SETTING_TO_M = {"2bit": 32, "1bit": 16, "nomid": 32}
 KEY_HEADS_PER_GROUP = 2
 VAL_HEADS_PER_GROUP = 8
 
 
 def default_channel_groups(M: int) -> Tuple[List[int], List[int], List[int]]:
+    """3-tier (low/mid/high) groups used by the multi kernel / PPL release."""
     if M == 32:
         high = [12, 13, 14, 15, 28, 29, 30, 31]
         mid = [4, 5, 6, 7, 8, 9, 10, 11, 20, 21, 22, 23, 24, 25, 26, 27]
@@ -25,22 +26,49 @@ def default_channel_groups(M: int) -> Tuple[List[int], List[int], List[int]]:
     return high, mid, low
 
 
+def nomid_channel_groups(M: int = 32) -> Tuple[List[int], List[int], List[int]]:
+    """
+    2-tier groups matching kernels/nomid Interface.cu / Kernel.cuh.
+
+    Packed slot i pairs low_groups[i] with high_groups[i] into one uint16.
+    For M=32 this yields MK=M/2=16 packed key codes per token.
+    """
+    if M == 32:
+        # Must match Interface.template.cu index walk order.
+        low = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]
+        high = [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]
+        mid: List[int] = []
+    elif M == 16:
+        low = [0, 1, 2, 3, 8, 9, 10, 11]
+        high = [4, 5, 6, 7, 12, 13, 14, 15]
+        mid = []
+    else:
+        raise ValueError(f"Unsupported nomid M={M}; expected 16 or 32")
+    return high, mid, low
+
+
 def resolve_packed_codebook_path(
     bit_setting: str,
     codebook_path: Optional[Union[str, Path]] = None,
     codebook_dir: Optional[Union[str, Path]] = None,
 ) -> Path:
     if bit_setting not in BIT_SETTING_TO_M:
-        raise ValueError("bit_setting must be '1bit' or '2bit'")
+        raise ValueError("bit_setting must be '1bit', '2bit', or 'nomid'")
 
-    path = (
-        Path(codebook_path)
-        if codebook_path is not None
-        else (Path(codebook_dir) if codebook_dir is not None else DEFAULT_CODEBOOK_DIR)
-        / f"llama3_{bit_setting}.pt"
-    )
+    if codebook_path is not None:
+        path = Path(codebook_path)
+    else:
+        root = Path(codebook_dir) if codebook_dir is not None else DEFAULT_CODEBOOK_DIR
+        # nomid ships separately; default filename llama3_nomid.pt
+        fname = f"llama3_{bit_setting}.pt"
+        path = root / fname
     if not path.is_file():
-        raise FileNotFoundError(f"Packed codebook not found: {path}")
+        raise FileNotFoundError(
+            f"Packed codebook not found: {path}. "
+            "Expected meltkv_codebook_v1 under codebooks/ "
+            "(llama3_2bit.pt / llama3_1bit.pt / llama3_nomid.pt), "
+            "or pass --codebook explicitly."
+        )
     return path
 
 

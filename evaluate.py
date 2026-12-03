@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 
-
 from __future__ import annotations
 
 import argparse
 import pathlib
 import random
 import sys
+
 import numpy as np
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
@@ -23,6 +23,7 @@ from meltkv.codebooks import (
     VAL_HEADS_PER_GROUP,
     default_channel_groups,
     load_packed_codebooks,
+    nomid_channel_groups,
     resolve_packed_codebook_path,
 )
 from meltkv.config import MeltKVConfig, load_config
@@ -40,7 +41,7 @@ def seed_everything(seed: int):
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="MeltKV perplexity evaluation")
+    p = argparse.ArgumentParser(description="MeltKV evaluation")
     p.add_argument(
         "-f",
         "--file",
@@ -48,14 +49,14 @@ def parse_args():
         required=True,
         help="Config json under configs/ (e.g. llama-3.1-8b.json)",
     )
-    p.add_argument("-d", "--dataset", type=str, required=True, help="PPL dataset name")
+    p.add_argument("-d", "--dataset", type=str, required=True, help="Dataset name")
     p.add_argument(
         "-M",
         type=int,
         default=None,
-        help="Number of PQ subspaces (must match bit-setting: 2bit→32, 1bit→16)",
+        help="PQ subspaces (2bit/nomid→32, 1bit→16)",
     )
-    p.add_argument("--nbits", type=int, default=None, help="Bits per subspace (value cache dtype)")
+    p.add_argument("--nbits", type=int, default=None, help="Value cache dtype bits")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--half", action="store_true", help="Use float16 weights")
     p.add_argument("--breakdown", action="store_true")
@@ -68,35 +69,71 @@ def parse_args():
     )
     p.add_argument(
         "--bit-setting",
-        choices=["1bit", "2bit"],
+        choices=["1bit", "2bit", "nomid"],
         default="2bit",
-        help="Select packed codebook: codebooks/llama3_{1bit,2bit}.pt",
+        help="Packed codebook selector / channel-group layout",
     )
     p.add_argument(
         "--codebook",
         type=str,
         default=None,
-        help="Path to a packed codebook .pt (default: codebooks/llama3_{bit}.pt)",
+        help="Path to packed codebook .pt",
     )
     p.add_argument("--model-path", type=str, default=None, help="Override HF model path")
     p.add_argument("--datasets-root", type=str, default=None, help="Override datasets root")
     p.add_argument(
         "--no-distort-recent",
         action="store_true",
-        help="Do not reconstruct quantized KV during prefill (faster, lower fidelity)",
+        help="Do not reconstruct quantized KV during prefill",
+    )
+    p.add_argument(
+        "--decode-mode",
+        choices=["off", "multi", "nomid"],
+        default="off",
+        help="Fused CUDA decode: off | multi(low/mid/high) | nomid(low/high)",
+    )
+    p.add_argument(
+        "--decode-kernel",
+        action="store_true",
+        help="Deprecated alias for --decode-mode multi",
+    )
+    p.add_argument(
+        "--bindings",
+        type=str,
+        default=None,
+        help="Path to bindings*.so (multi or nomid)",
+    )
+    p.add_argument(
+        "--max-residual-length",
+        type=int,
+        default=512,
+        help="FP16 residual window before flushing into packed codes",
+    )
+    p.add_argument("--prefill-length", type=int, default=8192)
+    p.add_argument("--max-new-tokens", type=int, default=None)
+    p.add_argument(
+        "--num-samples",
+        type=int,
+        default=4,
+        help="LongBench samples; <=0 means full split",
+    )
+    p.add_argument(
+        "--quant-rope",
+        choices=["auto", "pre", "post"],
+        default="auto",
+        help="KV quant relative to RoPE. auto: post if fused decode else pre",
     )
     return p.parse_args()
 
 
 def resolve_M(bit_setting: str, M: int | None) -> int:
-
     expected = BIT_SETTING_TO_M[bit_setting]
     if M is None:
         return expected
     if int(M) != expected:
         raise ValueError(
             f"-M {M} is incompatible with --bit-setting {bit_setting}. "
-            f"Use -M {expected} (2bit→32, 1bit→16)."
+            f"Use -M {expected}."
         )
     return expected
 
@@ -104,6 +141,10 @@ def resolve_M(bit_setting: str, M: int | None) -> int:
 def main():
     args = parse_args()
     Timer("").start()
+
+    decode_mode = args.decode_mode
+    if args.decode_kernel and decode_mode == "off":
+        decode_mode = "multi"
 
     config = MeltKVConfig()
     config.device = "cuda"
@@ -113,7 +154,6 @@ def main():
     config += load_config(config.config_root / args.file)
 
     config.bit_setting = args.bit_setting
-
     config.M = resolve_M(args.bit_setting, args.M)
     if args.nbits is not None:
         config.nbits = args.nbits
@@ -123,7 +163,17 @@ def main():
     config.half = args.half
     config.breakdown = args.breakdown
     config.distort_recent = not args.no_distort_recent
-    config.quant_rope = "pre"
+    config.decode_mode = decode_mode
+    config.use_decode_kernel = decode_mode != "off"
+    config.bindings_path = args.bindings
+    config.max_residual_length = int(args.max_residual_length)
+    config.prefill_length = int(args.prefill_length)
+    config.max_new_tokens = args.max_new_tokens
+    config.num_samples = int(args.num_samples)
+    if args.quant_rope == "auto":
+        config.quant_rope = "post" if decode_mode != "off" else "pre"
+    else:
+        config.quant_rope = args.quant_rope
     config.scalar_t = torch.float16 if config.half else torch.float32
     config.cache_dtype = nbits_to_dtype(config.nbits)
 
@@ -151,8 +201,8 @@ def main():
 
     tprint(f"Loading model from {config.model_path}")
     tprint(
-        f"bit_setting={config.bit_setting} M={config.M} "
-        f"key_hpg={key_hpg} val_hpg={val_hpg} quant_rope={config.quant_rope}"
+        f"bit_setting={config.bit_setting} M={config.M} d={config.d} "
+        f"decode_mode={config.decode_mode} quant_rope={config.quant_rope}"
     )
     with config.context.init_context:
         model = AutoModelForCausalLM.from_pretrained(
@@ -163,14 +213,12 @@ def main():
         if config.half:
             model = model.half()
 
-
     if "baseline" in config.pipeline:
         tprint("Baseline")
         evaluator = get_evaluator(config.dataset)
         with config.context.baseline_context:
             score = evaluator(model, tokenizer, **config.to_dict())
         tprint(f"Baseline score: {score}")
-
 
     if "evaluation" not in config.pipeline:
         tprint("Exit")
@@ -179,14 +227,22 @@ def main():
     L = config.model_config.num_hidden_layers
     H_kv = config.model_config.num_key_value_heads
     device = config.device
-    high_groups, mid_groups, low_groups = default_channel_groups(config.M)
+
+    if decode_mode == "nomid" or args.bit_setting == "nomid":
+        high_groups, mid_groups, low_groups = nomid_channel_groups(config.M)
+    else:
+        high_groups, mid_groups, low_groups = default_channel_groups(config.M)
 
     codebook_path = resolve_packed_codebook_path(
-        config.bit_setting,
+        "nomid" if (decode_mode == "nomid" or args.bit_setting == "nomid") else config.bit_setting,
         codebook_path=args.codebook,
         codebook_dir=ROOT / "codebooks",
     )
     tprint(f"Loading packed codebooks: {codebook_path}")
+    tprint(
+        f"channel groups high={len(high_groups)} mid={len(mid_groups)} low={len(low_groups)} "
+        f"(high={high_groups} mid={mid_groups} low={low_groups})"
+    )
     k_high, k_mid, k_low, v_all, cb_meta = load_packed_codebooks(
         codebook_path,
         device,
@@ -197,22 +253,35 @@ def main():
     )
     if cb_meta.get("M") is not None and int(cb_meta["M"]) != int(config.M):
         raise ValueError(
-            f"Config M={config.M} does not match packed codebook M={cb_meta['M']}. "
-            f"Use --bit-setting 2bit with -M 32, or 1bit with -M 16."
+            f"Config M={config.M} does not match packed codebook M={cb_meta['M']}."
         )
-    meta_key_hpg = int(cb_meta.get("key_heads_per_group") or key_hpg)
-    meta_val_hpg = int(cb_meta.get("val_heads_per_group") or val_hpg)
-    if meta_key_hpg != key_hpg or meta_val_hpg != val_hpg:
-        raise ValueError(
-            f"Packed codebook head-groups key/val={meta_key_hpg}/{meta_val_hpg} "
-            f"(expected {key_hpg}/{val_hpg})."
-        )
+    # Prefer packed-file head-grouping (nomid private runs often use key_hpg=4).
+    if cb_meta.get("key_heads_per_group") is not None:
+        key_hpg = int(cb_meta["key_heads_per_group"])
+    if cb_meta.get("val_heads_per_group") is not None:
+        val_hpg = int(cb_meta["val_heads_per_group"])
+    config.key_heads_per_group = key_hpg
+    config.val_heads_per_group = val_hpg
+    tprint(f"key_hpg={key_hpg} val_hpg={val_hpg}")
     if H_kv % key_hpg != 0 or H_kv % val_hpg != 0:
         raise ValueError(
             f"num_key_value_heads={H_kv} must be divisible by "
             f"key_hpg={key_hpg} and val_hpg={val_hpg}."
         )
+    if len(k_high) != H_kv // key_hpg:
+        raise ValueError(
+            f"Packed key groups={len(k_high)} != H_kv/key_hpg={H_kv // key_hpg}"
+        )
+    if len(v_all) != H_kv // val_hpg:
+        raise ValueError(
+            f"Packed value groups={len(v_all)} != H_kv/val_hpg={H_kv // val_hpg}"
+        )
 
+    if decode_mode != "off" and config.M != 32:
+        raise ValueError("Fused decode currently requires -M 32.")
+
+    # Reset singleton between runs in the same process.
+    MeltKVCache._instance = None
     cache = MeltKVCache(
         bs=1,
         num_key_value_heads=H_kv,
@@ -224,6 +293,10 @@ def main():
         d=config.d,
         scalar_t=config.scalar_t,
         device=device,
+        max_residual_length=config.max_residual_length,
+        bindings_path=config.bindings_path,
+        enable_kernel=decode_mode != "off",
+        decode_mode=decode_mode,
     )
     cache.set_tiered_codebooks(
         k_high,
