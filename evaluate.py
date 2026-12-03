@@ -125,7 +125,7 @@ def parse_args():
         "--num-samples",
         type=int,
         default=4,
-        help="LongBench samples; <=0 means full split",
+        help="LongBench: first N samples; N<=0 means full split",
     )
     p.add_argument(
         "--quant-rope",

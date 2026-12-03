@@ -89,6 +89,8 @@ cd kernels/nomid && python setup.py install
 
 ## Usage
 
+LongBench runs (`-d trec`, `triviaqa`, …) accept `--num-samples N`: evaluate the first `N` samples. Use `N <= 0` (e.g. `--num-samples -1`) for the full split.
+
 ```bash
 # Baseline (FP16)
 python evaluate.py -f llama-3.1-8b.json -d wikitext-2-raw-v1 --half -p baseline
@@ -109,7 +111,7 @@ python evaluate.py -f llama-3.1-8b.json -d wikitext-2-raw-v1 \
 python evaluate.py -f llama-3.1-8b.json -d wikitext-2-raw-v1 \
   --layout nomid --bit-setting 1bit --half -p evaluation
 
-# Fused multi (mid × 2bit only)
+# Fused multi (mid × 2bit only); --num-samples 4 = first 4 LongBench samples
 python evaluate.py -f llama-3.1-8b.json -d trec \
   --layout mid --bit-setting 2bit --decode-mode multi --half \
   -p evaluation --prefill-length 8192 --num-samples 4
@@ -118,6 +120,9 @@ python evaluate.py -f llama-3.1-8b.json -d trec \
 python evaluate.py -f llama-3.1-8b.json -d trec \
   --layout nomid --bit-setting 2bit --decode-mode nomid --half \
   -p evaluation --prefill-length 8192 --num-samples 4
+
+# Full LongBench split
+# ... same flags ... --num-samples -1
 ```
 
 ## Citation
