@@ -1,0 +1,10 @@
+{
+  "model_name": "mistral-7b",
+  "max_length": 8192,
+  "stride": 8192,
+  "d": 128,
+  "M": 32,
+  "layout": "mid",
+  "bit_setting": "2bit",
+  "folder": "Mistral-7B-Instruct-v0.3"
+}

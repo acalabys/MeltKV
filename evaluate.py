@@ -196,8 +196,6 @@ def main():
     seed_everything(config.seed)
 
     config.model_config = AutoConfig.from_pretrained(config.model_path)
-    if config.model_config.model_type != "llama":
-        raise ValueError("This release supports LLaMA family models only.")
     config.context = get_model_hooks(config.model_config.model_type)
 
     key_hpg, val_hpg = KEY_HEADS_PER_GROUP, VAL_HEADS_PER_GROUP
@@ -236,11 +234,13 @@ def main():
     high_groups, mid_groups, low_groups = resolve_channel_groups(layout, config.M)
     tier_name = "low+high" if layout == "nomid" else "low+mid+high"
 
+    model_key = getattr(config, "model_name", None) or config.model_config.model_type
     codebook_path = resolve_packed_codebook_path(
         layout,
         bit_setting,
         codebook_path=args.codebook,
         codebook_dir=ROOT / "codebooks",
+        model_key=model_key,
     )
     tprint(f"Loading packed codebooks: {codebook_path}")
     tprint(

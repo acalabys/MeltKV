@@ -4,8 +4,6 @@
 
 Accepted to appear in ICCAD 2026.
 
-> Built upon [MILLION](https://github.com/ZongwuWang/MILLION) (DAC'25).
-
 **Language:** C++/CUDA (fused kernels) + Python
 
 ## Overview
@@ -20,27 +18,17 @@ At comparable perplexity, MeltKV achieves **48.1% lower memory** and **52.9% low
   <img src="assets/overview.png" width="95%" alt="MeltKV overview">
 </p>
 
-## Layout × bit matrix
+## Layout × bit
 
-Two orthogonal knobs:
-
-- **`--layout`**: key-tier geometry
-  - `mid` — **low + mid + high** (6 / 8 / 10)
-  - `nomid` — **low + high** only (6 / 10)
-- **`--bit-setting`**: compression density → subspace count `M`
-  - `1bit` → `M=16`
-  - `2bit` → `M=32`
-
-| `--layout` | `--bit-setting` | Key tiers | M | Codebook | Default fused decode |
-|------------|-----------------|-----------|---|----------|----------------------|
+| `--layout` | `--bit-setting` | Key tiers | M | Codebook | Fused decode |
+|------------|-----------------|-----------|---|----------|--------------|
 | `mid` | `2bit` | low+mid+high | 32 | `llama3_2bit.pt` | `multi` |
-| `mid` | `1bit` | low+mid+high | 16 | `llama3_1bit.pt` | `off` (no multi M=16 `.so`) |
+| `mid` | `1bit` | low+mid+high | 16 | `llama3_1bit.pt` | `off` |
 | `nomid` | `2bit` | low+high | 32 | `llama3_nomid.pt` | `nomid` |
 | `nomid` | `1bit` | low+high | 16 | `llama3_nomid_1bit.pt` | `nomid` |
 
-- Default PPL / LongBench accuracy path: `--decode-mode off` (dequant + SDPA, usually `--quant-rope pre`).
-- Fused GPU kernels: `--decode-mode multi|nomid|auto` (skip FP16 KV materialization).
-- Legacy: `--bit-setting nomid` ≡ `--layout nomid --bit-setting 2bit`.
+- Accuracy path: `--decode-mode off` (dequant + SDPA; usually `--quant-rope pre`).
+- Fused kernels: `--decode-mode multi|nomid` (skip FP16 KV materialization). `multi` supports M=32 only.
 
 ## Results
 
@@ -60,70 +48,36 @@ conda activate meltkv
 pip install -r requirements.txt
 ```
 
-Set the HuggingFace LLaMA path in `configs/llama-3.1-8b.json` (`folder`), or pass `--model-path`. Place evaluation datasets under `datasets/`.
+Set the HuggingFace model path in `configs/llama-3.1-8b.json` (`folder`), or pass `--model-path`. Place datasets under `datasets/`.
 
-### Codebooks
+**Codebooks** live in `codebooks/` and are chosen from `--layout` × `--bit-setting` (see table above). Training follows Coupled Quantization (CQ) [Zhang et al., 2024].
 
-Shipped under `codebooks/`:
-
-| File | Layout × bit |
-|------|--------------|
-| `llama3_2bit.pt` | mid × 2bit |
-| `llama3_1bit.pt` | mid × 1bit |
-| `llama3_nomid.pt` | nomid × 2bit |
-| `llama3_nomid_1bit.pt` | nomid × 1bit |
-
-> Codebook training follows Coupled Quantization (CQ) [Zhang et al., 2024].
-
-### CUDA kernels (optional)
-
-| Mode | Binding | Tiers | M |
-|------|---------|-------|---|
-| `multi` | `kernels/bindings*.so` | 6+8+10 | 32 only |
-| `nomid` | `kernels/nomid/bindings*.so` | 6+10 | 16 and 32 |
+**CUDA kernels** (optional):
 
 ```bash
-cd kernels && python setup.py install
-cd kernels/nomid && python setup.py install
+cd kernels && python setup.py install          # multi
+cd kernels/nomid && python setup.py install    # nomid
 ```
 
 ## Usage
 
-LongBench runs (`-d trec`, `triviaqa`, …) accept `--num-samples N`: evaluate the first `N` samples. Use `N <= 0` (e.g. `--num-samples -1`) for the full split.
-
 ```bash
-# Baseline (FP16)
-python evaluate.py -f llama-3.1-8b.json -d wikitext-2-raw-v1 --half -p baseline
-
-# mid × 2bit (low+mid+high, M=32)
+# WikiText-2 PPL (change --layout / --bit-setting as needed)
 python evaluate.py -f llama-3.1-8b.json -d wikitext-2-raw-v1 \
   --layout mid --bit-setting 2bit --half -p evaluation
 
-# mid × 1bit (low+mid+high, M=16)
-python evaluate.py -f llama-3.1-8b.json -d wikitext-2-raw-v1 \
-  --layout mid --bit-setting 1bit --half -p evaluation
+# LongBench: --num-samples N (first N); N <= 0 = full split
+python evaluate.py -f llama-3.1-8b.json -d trec \
+  --layout mid --bit-setting 2bit --decode-mode off --quant-rope pre --half \
+  -p evaluation --prefill-length 8192 --num-samples 4
 
-# nomid × 2bit (low+high, M=32)
-python evaluate.py -f llama-3.1-8b.json -d wikitext-2-raw-v1 \
-  --layout nomid --bit-setting 2bit --half -p evaluation
-
-# nomid × 1bit (low+high, M=16)
-python evaluate.py -f llama-3.1-8b.json -d wikitext-2-raw-v1 \
-  --layout nomid --bit-setting 1bit --half -p evaluation
-
-# Fused multi (mid × 2bit only); --num-samples 4 = first 4 LongBench samples
+# Fused decode example (mid × 2bit → multi)
 python evaluate.py -f llama-3.1-8b.json -d trec \
   --layout mid --bit-setting 2bit --decode-mode multi --half \
   -p evaluation --prefill-length 8192 --num-samples 4
-
-# Fused nomid (1bit and 2bit)
-python evaluate.py -f llama-3.1-8b.json -d trec \
-  --layout nomid --bit-setting 2bit --decode-mode nomid --half \
-  -p evaluation --prefill-length 8192 --num-samples 4
-
-# Full LongBench split
-# ... same flags ... --num-samples -1
 ```
+
+Baseline FP16: same command with `-p baseline` and without `--layout` / `--bit-setting`.
 
 ## Citation
 
@@ -147,4 +101,4 @@ python evaluate.py -f llama-3.1-8b.json -d trec \
 
 ## License
 
-GPL-3.0 (see `LICENSE`), following MILLION.
+GPL-3.0 (see `LICENSE`).

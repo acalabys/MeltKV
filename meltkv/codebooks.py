@@ -94,13 +94,33 @@ def resolve_channel_groups(
     raise ValueError(f"Unknown layout={layout}")
 
 
-def default_codebook_name(layout: str, bit_setting: str) -> str:
+# HF model_type / config model_name → codebook filename prefix
+MODEL_CODEBOOK_PREFIX = {
+    "llama": "llama3",
+    "llama-3.1-8b": "llama3",
+    "llama-3-instruct": "llama3instruct",
+    "qwen2": "qwen25",
+    "qwen2.5-7b": "qwen25",
+    "mistral": "mistral",
+    "mistral-7b": "mistral",
+    "granite": "granite",
+    "granite-3.0-8b": "granite",
+}
+
+
+def default_codebook_name(
+    layout: str,
+    bit_setting: str,
+    model_key: Optional[str] = None,
+) -> str:
+    prefix = "llama3"
+    if model_key:
+        prefix = MODEL_CODEBOOK_PREFIX.get(model_key, model_key)
     if layout == "mid":
-        return f"llama3_{bit_setting}.pt"
-    # nomid
+        return f"{prefix}_{bit_setting}.pt"
     if bit_setting == "2bit":
-        return "llama3_nomid.pt"  # legacy filename for nomid×2bit
-    return f"llama3_nomid_{bit_setting}.pt"
+        return f"{prefix}_nomid.pt"
+    return f"{prefix}_nomid_{bit_setting}.pt"
 
 
 def resolve_packed_codebook_path(
@@ -108,18 +128,18 @@ def resolve_packed_codebook_path(
     bit_setting: str,
     codebook_path: Optional[Union[str, Path]] = None,
     codebook_dir: Optional[Union[str, Path]] = None,
+    model_key: Optional[str] = None,
 ) -> Path:
     if codebook_path is not None:
         path = Path(codebook_path)
     else:
         root = Path(codebook_dir) if codebook_dir is not None else DEFAULT_CODEBOOK_DIR
-        path = root / default_codebook_name(layout, bit_setting)
+        path = root / default_codebook_name(layout, bit_setting, model_key=model_key)
     if not path.is_file():
         raise FileNotFoundError(
             f"Packed codebook not found: {path}. "
-            "Expected under codebooks/: "
-            "llama3_2bit.pt, llama3_1bit.pt, llama3_nomid.pt, llama3_nomid_1bit.pt "
-            "(or pass --codebook)."
+            "Pass --codebook or place files under codebooks/ "
+            "(llama3_*, qwen25_*, mistral_*, granite_*)."
         )
     return path
 
